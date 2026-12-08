@@ -6,6 +6,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::{Connection, OpenFlags, params};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
@@ -103,7 +104,7 @@ impl Secret {
             return Err(AppError::new(
                 "session_invalid",
                 "The stored Splice session cannot be used.",
-                "Open splice.com in Firefox and sign in again. Do not paste the cookie into the terminal.",
+                "Sign in to splice.com in Firefox again. Do not paste the cookie into the terminal.",
             ));
         }
         Ok(Self(Zeroizing::new(value)))
@@ -135,8 +136,29 @@ fn token_shape(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Where a session token was read from. Values are never part of this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TokenOrigin {
+    Env,
+    Keyring,
+    Firefox,
+}
+
+impl TokenOrigin {
+    fn expired_message(self) -> &'static str {
+        match self {
+            Self::Env => "The Splice session from the token environment variable has expired.",
+            Self::Keyring => "The Splice session in the OS keyring has expired.",
+            Self::Firefox => "The Splice session in Firefox has expired.",
+        }
+    }
+}
+
 pub(crate) struct Session {
-    pub profile: String,
+    pub origin: TokenOrigin,
+    /// Env var name, keyring `service/account`, or Firefox profile name.
+    pub location: String,
     token: Secret,
 }
 
@@ -144,15 +166,55 @@ impl fmt::Debug for Session {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Session")
-            .field("profile", &self.profile)
+            .field("origin", &self.origin)
+            .field("location", &self.location)
             .field("token", &self.token)
             .finish()
     }
 }
 
 impl Session {
+    /// Validate shape and expiry. The token value is never logged.
+    pub fn from_token(
+        origin: TokenOrigin,
+        location: impl Into<String>,
+        token: String,
+        now_seconds: u64,
+    ) -> Result<Self, AppError> {
+        let token = Secret::new(token)?;
+        if jwt_expiry(token.as_str()).is_some_and(|exp| exp <= now_seconds) {
+            return Err(AppError::new(
+                "session_expired",
+                origin.expired_message(),
+                "Sign in to splice.com in Firefox again. If you keep the token in the OS keyring, refresh it with spliceclaw auth login --from-firefox.",
+            ));
+        }
+        Ok(Self {
+            origin,
+            location: location.into(),
+            token,
+        })
+    }
+
     pub fn authorization(&self) -> String {
         format!("Bearer {}", self.token.as_str())
+    }
+
+    /// Raw token for the OS keyring only. Never print or log it.
+    pub fn secret(&self) -> &str {
+        self.token.as_str()
+    }
+
+    pub fn expires_at(&self) -> Option<u64> {
+        jwt_expiry(self.token.as_str())
+    }
+
+    pub fn firefox_profile(&self) -> Option<&str> {
+        (self.origin == TokenOrigin::Firefox).then_some(self.location.as_str())
+    }
+
+    pub fn describe(&self) -> serde_json::Value {
+        serde_json::json!({ "source": self.origin, "path": self.location })
     }
 }
 
@@ -263,41 +325,6 @@ fn ambiguous_profile() -> AppError {
     )
 }
 
-/// Prefer `SPLICECLAW_TOKEN` when set (bird-style durable env), else Firefox cookies.
-/// The token value is never logged or written by this function.
-pub(crate) fn resolve_session(
-    root: &Path,
-    requested: Option<&str>,
-    now_seconds: u64,
-) -> Result<Session, AppError> {
-    if requested.is_none()
-        && let Ok(token) = std::env::var("SPLICECLAW_TOKEN")
-        && !token.is_empty()
-    {
-        return session_from_token("env", token, now_seconds);
-    }
-    read_session(root, requested, now_seconds)
-}
-
-pub(crate) fn env_token_present() -> bool {
-    std::env::var_os("SPLICECLAW_TOKEN").is_some_and(|value| !value.is_empty())
-}
-
-fn session_from_token(profile: &str, token: String, now_seconds: u64) -> Result<Session, AppError> {
-    let token = Secret::new(token)?;
-    if jwt_expiry(token.as_str()).is_some_and(|exp| exp <= now_seconds) {
-        return Err(AppError::new(
-            "session_expired",
-            "The Splice session from SPLICECLAW_TOKEN has expired.",
-            "Refresh the token with the local sync helper, or open splice.com in Firefox and sign in again.",
-        ));
-    }
-    Ok(Session {
-        profile: profile.to_owned(),
-        token,
-    })
-}
-
 pub(crate) fn read_session(
     root: &Path,
     requested: Option<&str>,
@@ -353,10 +380,15 @@ pub(crate) fn read_session(
         return Err(AppError::new(
             code,
             "No unique unexpired Splice session was found in the selected Firefox profile.",
-            "Open splice.com in that Firefox profile and sign in, or set SPLICECLAW_TOKEN via the local sync helper. Container tabs are not selected.",
+            "Open splice.com in that Firefox profile and sign in. On hosts without Firefox, store a token with spliceclaw auth login --with-token or set SPLICECLAW_TOKEN. Container tabs are not selected.",
         ));
     }
-    session_from_token(&profile, tokens.pop().unwrap(), now_seconds)
+    Session::from_token(
+        TokenOrigin::Firefox,
+        profile,
+        tokens.pop().unwrap(),
+        now_seconds,
+    )
 }
 
 fn jwt_expiry(token: &str) -> Option<u64> {
@@ -368,6 +400,14 @@ fn jwt_expiry(token: &str) -> Option<u64> {
 
 pub(crate) fn firefox_present(root: &Path) -> bool {
     root.join("profiles.ini").is_file()
+}
+
+#[cfg(test)]
+pub(crate) fn sample_token(exp: u64) -> String {
+    let header = URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}");
+    let payload = URL_SAFE_NO_PAD.encode(format!("{{\"exp\":{exp}}}").as_bytes());
+    let signature = URL_SAFE_NO_PAD.encode(b"sig");
+    format!("{header}.{payload}.{signature}")
 }
 
 #[cfg(test)]
@@ -399,13 +439,6 @@ mod tests {
         .unwrap();
     }
 
-    fn sample_token(exp: u64) -> String {
-        let header = URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}");
-        let payload = URL_SAFE_NO_PAD.encode(format!("{{\"exp\":{exp}}}").as_bytes());
-        let signature = URL_SAFE_NO_PAD.encode(b"sig");
-        format!("{header}.{payload}.{signature}")
-    }
-
     #[test]
     fn reads_splice_token_without_printing_it() {
         let root = fixture();
@@ -427,7 +460,7 @@ mod tests {
             4_000_000_000,
         );
         let session = read_session(root.path(), None, 1_000).unwrap();
-        assert_eq!(session.profile, "main");
+        assert_eq!(session.location, "main");
         assert!(!format!("{session:?}").contains(&token));
         assert!(session.authorization().starts_with("Bearer "));
     }
@@ -450,41 +483,36 @@ mod tests {
     }
 
     #[test]
-    fn resolve_session_prefers_env_token() {
+    fn named_profile_and_origin_are_reported() {
         let root = fixture();
-        let token = sample_token(4_000_000_000);
-        // SAFETY: test-only env mutation in a serial unit test.
-        unsafe {
-            std::env::set_var("SPLICECLAW_TOKEN", &token);
-        }
-        let session = resolve_session(root.path(), None, 1_000).unwrap();
-        assert_eq!(session.profile, "env");
-        assert!(session.authorization().starts_with("Bearer "));
-        unsafe {
-            std::env::remove_var("SPLICECLAW_TOKEN");
-        }
-    }
-
-    #[test]
-    fn resolve_session_keeps_firefox_when_profile_flag_set() {
-        let root = fixture();
-        let firefox_token = sample_token(4_000_000_000);
         add(
             root.path(),
             "_splice_token_prod",
             ".splice.com",
             "",
-            &firefox_token,
+            &sample_token(4_000_000_000),
             4_000_000_000,
         );
-        let env_token = sample_token(3_999_999_999);
-        unsafe {
-            std::env::set_var("SPLICECLAW_TOKEN", &env_token);
-        }
-        let session = resolve_session(root.path(), Some("main"), 1_000).unwrap();
-        assert_eq!(session.profile, "main");
-        unsafe {
-            std::env::remove_var("SPLICECLAW_TOKEN");
-        }
+        let session = read_session(root.path(), Some("main"), 1_000).unwrap();
+        assert_eq!(session.origin, TokenOrigin::Firefox);
+        assert_eq!(session.firefox_profile(), Some("main"));
+        assert_eq!(session.expires_at(), Some(4_000_000_000));
+    }
+
+    #[test]
+    fn container_tab_cookie_is_not_selected() {
+        let root = fixture();
+        add(
+            root.path(),
+            "_splice_token_prod",
+            ".splice.com",
+            "^userContextId=1",
+            &sample_token(4_000_000_000),
+            4_000_000_000,
+        );
+        assert_eq!(
+            read_session(root.path(), None, 1_000).unwrap_err().code,
+            "session_missing"
+        );
     }
 }

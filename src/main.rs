@@ -1,4 +1,6 @@
+mod auth;
 mod cli;
+mod config;
 mod error;
 mod firefox;
 mod splice;
@@ -10,10 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use serde_json::{Value, json};
 
-use crate::cli::{Cli, Command};
+use crate::auth::{OsKeyring, Sources};
+use crate::cli::{AuthCommand, Cli, Command};
+use crate::config::Config;
 use crate::error::AppError;
 use crate::firefox::{
-    Locations, env_token_present, firefox_executable_present, firefox_present, resolve_session,
+    Locations, Session, TokenOrigin, firefox_executable_present, firefox_present, read_session,
 };
 use crate::splice::{
     MediaChoice, SourcePlan, catalog_uuid, download_file, fetch_account, fetch_asset,
@@ -91,30 +95,137 @@ fn search_query(value: &str) -> Result<&str, AppError> {
     Ok(query)
 }
 
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn session(cli: &Cli, config: &Config, locations: &Locations) -> Result<Session, AppError> {
+    let now = now_seconds()?;
+    let firefox = |profile: Option<&str>| read_session(&locations.firefox, profile, now);
+    auth::resolve(
+        config,
+        cli.profile.as_deref(),
+        &Sources {
+            env: &process_env,
+            store: &OsKeyring,
+            firefox: &firefox,
+            now,
+        },
+    )
+}
+
 fn run(cli: &Cli) -> Result<Value, AppError> {
     let command = cli.command.label();
+    let (config_path, config_origin) =
+        config::resolve_path(cli.config.as_deref(), std::env::consts::OS, |key| {
+            std::env::var_os(key)
+        })?;
+    if let Command::Init { force } = &cli.command {
+        let replaced = config::write_default(&config_path, *force)?;
+        return Ok(success(
+            command,
+            "Wrote the default config. It names token sources and holds no token.",
+            json!({
+                "configPath": config_path,
+                "configOrigin": config_origin,
+                "replaced": replaced
+            }),
+        ));
+    }
+    let loaded = config::load(config_path, config_origin)?;
+    let config = &loaded.config;
     let locations = Locations::discover()?;
     match &cli.command {
+        Command::Init { .. } => unreachable!(),
         Command::Doctor => Ok(success(
             command,
-            "Local transport presence only. Cookie values were not opened.",
+            "Local transport presence only. Token and cookie values were not printed.",
             json!({
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
+                "config": {
+                    "path": loaded.path,
+                    "origin": loaded.origin,
+                    "present": loaded.present
+                },
+                "token": auth::diagnostics(config, &process_env, &OsKeyring),
                 "firefoxConfig": firefox_present(&locations.firefox),
                 "firefoxExecutable": firefox_executable_present(),
-                "envToken": env_token_present()
+                "envToken": process_env(&config.splice.token_env)
+                    .is_some_and(|value| !value.trim().is_empty())
             }),
         )),
-        Command::Auth { .. } => {
-            let session =
-                resolve_session(&locations.firefox, cli.profile.as_deref(), now_seconds()?)?;
+        Command::Auth {
+            command:
+                AuthCommand::Login {
+                    with_token,
+                    from_firefox,
+                },
+        } => {
+            let now = now_seconds()?;
+            let session = if *from_firefox {
+                read_session(
+                    &locations.firefox,
+                    cli.profile.as_deref().or(config.firefox.profile()),
+                    now,
+                )?
+            } else {
+                debug_assert!(*with_token);
+                Session::from_token(
+                    TokenOrigin::Keyring,
+                    config.splice.keyring_path(),
+                    auth::read_stdin_token()?,
+                    now,
+                )?
+            };
+            auth::save(config, &OsKeyring, &session)?;
+            Ok(success(
+                command,
+                "Stored the Splice token in the OS keyring. The value was not printed. Splice was not contacted.",
+                json!({
+                    "from": if *from_firefox { "firefox" } else { "stdin" },
+                    "firefoxProfile": session.firefox_profile(),
+                    "keyring": {
+                        "service": config.splice.token_keyring_service,
+                        "account": config.splice.token_keyring_account
+                    },
+                    "expiresAt": session.expires_at(),
+                    "tokenSource": config.splice.token_source
+                }),
+            ))
+        }
+        Command::Auth {
+            command: AuthCommand::Logout,
+        } => {
+            let removed = auth::forget(config, &OsKeyring)?;
+            Ok(success(
+                command,
+                if removed {
+                    "Removed the Splice token from the OS keyring. Firefox was not touched."
+                } else {
+                    "No Splice token was stored in the OS keyring. Firefox was not touched."
+                },
+                json!({
+                    "removed": removed,
+                    "keyring": {
+                        "service": config.splice.token_keyring_service,
+                        "account": config.splice.token_keyring_account
+                    }
+                }),
+            ))
+        }
+        Command::Auth {
+            command: AuthCommand::Status,
+        } => {
+            let session = session(cli, config, &locations)?;
             if !cli.live {
                 return Ok(success(
                     command,
                     "Splice session is present. Splice was not contacted.",
                     json!({
-                        "firefoxProfile": session.profile,
+                        "token": session.describe(),
+                        "firefoxProfile": session.firefox_profile(),
+                        "expiresAt": session.expires_at(),
                         "live": false,
                         "session": "present"
                     }),
@@ -125,7 +236,8 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
                 command,
                 "Read the Splice account with one request. No sample was purchased.",
                 json!({
-                    "firefoxProfile": session.profile,
+                    "token": session.describe(),
+                    "firefoxProfile": session.firefox_profile(),
                     "live": true,
                     "account": account
                 }),
@@ -144,8 +256,7 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
                     "Run search again with --limit 8.",
                 ));
             }
-            let session =
-                resolve_session(&locations.firefox, cli.profile.as_deref(), now_seconds()?)?;
+            let session = session(cli, config, &locations)?;
             let (records, hits) = search(
                 &session,
                 search_query(query)?,
@@ -156,7 +267,7 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
                 command,
                 "Searched samples. No credit was spent.",
                 json!({
-                    "firefoxProfile": session.profile,
+                    "token": session.describe(),
                     "records": records,
                     "category": category_name,
                     "samples": hits
@@ -170,8 +281,7 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
         } => {
             require_live(cli.live)?;
             catalog_uuid(uuid)?;
-            let session =
-                resolve_session(&locations.firefox, cli.profile.as_deref(), now_seconds()?)?;
+            let session = session(cli, config, &locations)?;
             let asset = resolve_asset(&session, uuid, *preview, *confirm)?;
             Ok(success(
                 command,
@@ -187,8 +297,7 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
         } => {
             require_live(cli.live)?;
             catalog_uuid(uuid)?;
-            let session =
-                resolve_session(&locations.firefox, cli.profile.as_deref(), now_seconds()?)?;
+            let session = session(cli, config, &locations)?;
             let asset = resolve_asset(&session, uuid, *preview, *confirm)?;
             let url = asset
                 .get("url")
@@ -215,7 +324,7 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
 }
 
 fn resolve_asset(
-    session: &crate::firefox::Session,
+    session: &Session,
     uuid: &str,
     preview: bool,
     confirm: bool,
