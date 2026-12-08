@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Read the Splice token from the resident Chrome that fabcli, sfabcli, and mixamocli share, over the DevTools protocol (default `http://127.0.0.1:9223`, `[chrome] endpoint` or `SPLICECLAW_CDP`). Only the `https://splice.com/` cookies are requested with `Network.getCookies`; no Chrome file is opened and no encryption is broken, so Chrome can stay open. Loopback `http://` endpoints only.
+- `token_source = "auto"` now reads the env var, the OS keyring item, the resident Chrome, then Firefox. `token_source = "chrome"` reads Chrome only. `--profile` still forces Firefox.
+- `spliceclaw auth open` opens splice.com in the resident Chrome for sign-in. `spliceclaw auth login --from-chrome` copies the token into the OS keyring.
+- `doctor` reports whether the resident Chrome answers (`chromeCdp`) without requesting cookies.
+- `[chrome] user_data_dir` reads your everyday Chrome instead (`"default"` is the OS's standard Chrome directory). Allow remote debugging at chrome://inspect/#remote-debugging (Chrome 144+); spliceclaw reads `DevToolsActivePort`, attaches to one tab over the browser socket, asks it for the splice.com cookies, and detaches. Chrome asks for permission on every connection, so `auth login --from-chrome` once and read the keyring after that. A denied dialog returns `cdp_refused`.
 - Auth now follows crawlkit apps such as discrawl and slacrawl. A config file (`--config`, `SPLICECLAW_CONFIG`, or `~/.config/spliceclaw/config.toml`) sets `token_source`, `token_env`, and the OS keyring item. It never holds the token.
 - `token_source = "auto"` (default) reads `SPLICECLAW_TOKEN`, then the OS keyring item `spliceclaw/splice_token`, then the Firefox cookie. `env`, `keyring`, `firefox`, and `none` select one path.
 - `spliceclaw auth login --from-firefox` or `--with-token` (stdin pipe only) stores the token in the macOS Keychain, Windows Credential Manager, or Secret Service. `spliceclaw auth logout` removes it.

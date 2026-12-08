@@ -9,14 +9,14 @@ use clap::{ArgGroup, Parser, Subcommand};
     about = "Search your own Splice Sounds samples from your own Splice session"
 )]
 #[command(
-    after_help = "Offline unless --live is set.\nsearch does not spend credits. link prints a URL and does not save a file.\ndownload saves one audio file. An unlicensed source file needs --confirm and spends 1 credit.\n--preview uses the preview MP3 and never purchases.\n\nAuth works like crawlkit apps. The config (~/.config/spliceclaw/config.toml, SPLICECLAW_CONFIG, or --config) names the token source and never holds the token.\ntoken_source = auto reads SPLICECLAW_TOKEN, then the OS keyring item spliceclaw/splice_token, then the Firefox cookie.\nauth login stores the token in the OS keyring from Firefox or from a pipe. doctor reports where a token is, never its value.\nCookies are never printed or accepted as CLI arguments. --profile forces Firefox."
+    after_help = "Offline unless --live is set.\nsearch does not spend credits. link prints a URL and does not save a file.\ndownload saves one audio file. An unlicensed source file needs --confirm and spends 1 credit.\n--preview uses the preview MP3 and never purchases.\n\nAuth works like crawlkit apps. The config (~/.config/spliceclaw/config.toml, SPLICECLAW_CONFIG, or --config) names the token source and never holds the token.\ntoken_source = auto reads SPLICECLAW_TOKEN, then the OS keyring item spliceclaw/splice_token, then the resident Chrome, then the Firefox cookie.\nChrome is either the resident one fabcli uses, started with --remote-debugging-port (default http://127.0.0.1:9223, SPLICECLAW_CDP overrides), or your everyday Chrome when [chrome] user_data_dir is set and remote debugging is allowed at chrome://inspect/#remote-debugging. Everyday Chrome asks for permission on every connection. Only splice.com cookies are requested.\nauth open opens splice.com in that Chrome for sign-in. auth login stores the token in the OS keyring from Chrome, Firefox, or a pipe. doctor reports where a token is, never its value.\nCookies are never printed or accepted as CLI arguments. --profile forces Firefox."
 )]
 pub(crate) struct Cli {
     /// Contact Splice. Without this flag, only local session presence is checked.
     #[arg(long, global = true)]
     pub live: bool,
 
-    /// Firefox profile name from profiles.ini. Not a cookie value. Forces Firefox over env and keyring.
+    /// Firefox profile name from profiles.ini. Not a cookie value. Forces Firefox over env, keyring, and Chrome.
     #[arg(long, global = true)]
     pub profile: Option<String>,
 
@@ -86,16 +86,21 @@ pub(crate) enum AuthCommand {
     /// Report session presence and source, or with --live the username and credits.
     Status,
     /// Store the Splice token in the OS keyring item from the config.
-    #[command(group(ArgGroup::new("input").required(true).args(["with_token", "from_firefox"])))]
+    #[command(group(ArgGroup::new("input").required(true).args(["with_token", "from_chrome", "from_firefox"])))]
     Login {
         /// Read the token from a pipe on standard input. A terminal is refused.
         #[arg(long)]
         with_token: bool,
+        /// Copy the token from Chrome over the DevTools protocol.
+        #[arg(long)]
+        from_chrome: bool,
         /// Copy the token from the Firefox cookie. Use --profile to pick a profile.
         #[arg(long)]
         from_firefox: bool,
     },
-    /// Remove the Splice token from the OS keyring item. Firefox is not touched.
+    /// Open splice.com in Chrome so you can sign in. Nothing is read.
+    Open,
+    /// Remove the Splice token from the OS keyring item. The browsers are not touched.
     Logout,
 }
 
@@ -105,6 +110,7 @@ impl Command {
             Self::Auth { command } => match command {
                 AuthCommand::Status => "auth status",
                 AuthCommand::Login { .. } => "auth login",
+                AuthCommand::Open => "auth open",
                 AuthCommand::Logout => "auth logout",
             },
             Self::Doctor => "doctor",

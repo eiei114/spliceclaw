@@ -1,13 +1,14 @@
 //! Token resolution in the style of crawlkit apps (discrawl, slacrawl):
 //! the config names a `token_source`, an env var, and an OS keyring item.
 //! `doctor` reports where a token would come from, never its value.
-//! Firefox stays available as the local browser session source.
+//! The browser session comes from the resident Chrome over CDP, with Firefox as the fallback.
 
 use std::io::{IsTerminal, Read};
 
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use crate::chrome;
 use crate::config::{Config, TokenSource};
 use crate::error::AppError;
 use crate::firefox::{Session, TokenOrigin};
@@ -94,12 +95,12 @@ fn keyring_error(error: StoreError) -> AppError {
         StoreError::Unavailable => AppError::new(
             "keyring_unavailable",
             "The OS keyring cannot be used.",
-            "Unlock the OS keyring, or use SPLICECLAW_TOKEN or Firefox instead.",
+            "Unlock the OS keyring, or use SPLICECLAW_TOKEN, the resident Chrome, or Firefox instead.",
         ),
         StoreError::TooLong => AppError::new(
             "keyring_too_long",
             "The Splice token is too long for the OS keyring.",
-            "Use SPLICECLAW_TOKEN or Firefox instead.",
+            "Use SPLICECLAW_TOKEN, the resident Chrome, or Firefox instead.",
         ),
     }
 }
@@ -108,7 +109,7 @@ fn keyring_missing() -> AppError {
     AppError::new(
         "keyring_missing",
         "No Splice token is stored in the OS keyring item.",
-        "Run spliceclaw auth login --from-firefox, or pipe a token to spliceclaw auth login --with-token.",
+        "Run spliceclaw auth login --from-chrome or --from-firefox, or pipe a token to spliceclaw auth login --with-token.",
     )
 }
 
@@ -128,10 +129,11 @@ fn auth_disabled() -> AppError {
     )
 }
 
-/// Inputs for resolution. Real runs pass the process env, the OS keyring, and Firefox.
+/// Inputs for resolution. Real runs pass the process env, the OS keyring, the resident Chrome, and Firefox.
 pub(crate) struct Sources<'a> {
     pub env: &'a dyn Fn(&str) -> Option<String>,
     pub store: &'a dyn TokenStore,
+    pub chrome: &'a dyn Fn() -> Result<Session, AppError>,
     pub firefox: &'a dyn Fn(Option<&str>) -> Result<Session, AppError>,
     pub now: u64,
 }
@@ -169,7 +171,7 @@ fn keyring_session(config: &Config, sources: &Sources) -> Result<Option<Session>
 }
 
 /// `--profile` forces Firefox. Otherwise `token_source` decides:
-/// auto = env, keyring, Firefox; env = env, keyring; keyring; firefox; none.
+/// auto = env, keyring, Chrome, Firefox; env = env, keyring; keyring; chrome; firefox; none.
 pub(crate) fn resolve(
     config: &Config,
     profile_flag: Option<&str>,
@@ -181,6 +183,7 @@ pub(crate) fn resolve(
     let firefox_profile = config.firefox.profile();
     match config.splice.token_source {
         TokenSource::None => Err(auth_disabled()),
+        TokenSource::Chrome => (sources.chrome)(),
         TokenSource::Firefox => (sources.firefox)(firefox_profile),
         TokenSource::Keyring => keyring_session(config, sources)?.ok_or_else(keyring_missing),
         TokenSource::Env => {
@@ -193,8 +196,8 @@ pub(crate) fn resolve(
             if let Some(session) = env_session(config, sources)? {
                 return Ok(session);
             }
-            // A stale keyring item must not hide a fresh Firefox session.
-            // An unavailable keyring is skipped so Firefox-only hosts keep working.
+            // A stale keyring item must not hide a fresh browser session.
+            // An unavailable keyring is skipped so browser-only hosts keep working.
             let mut stale = None;
             match keyring_session(config, sources) {
                 Ok(Some(session)) => return Ok(session),
@@ -202,7 +205,13 @@ pub(crate) fn resolve(
                 Err(error) if error.code == "keyring_unavailable" => {}
                 Err(error) => stale = Some(error),
             }
-            (sources.firefox)(firefox_profile).map_err(|error| stale.unwrap_or(error))
+            // When both browsers fail, Chrome speaks: it is the primary browser path.
+            // token_source = "firefox" shows Firefox's own error.
+            let chrome = match (sources.chrome)() {
+                Ok(session) => return Ok(session),
+                Err(error) => error,
+            };
+            (sources.firefox)(firefox_profile).map_err(|_| stale.unwrap_or(chrome))
         }
     }
 }
@@ -302,10 +311,19 @@ pub(crate) fn diagnostics(
             "checked": false
         })
     };
+    let chrome = match chrome::select(&config.chrome, std::env::consts::OS, env) {
+        Ok(chrome) => json!({
+            "mode": chrome.mode(),
+            "location": chrome.location(),
+            "checked": source.uses_chrome()
+        }),
+        Err(error) => json!({ "checked": source.uses_chrome(), "error": error.code }),
+    };
     json!({
         "tokenSource": source,
         "env": if source.uses_env() { env_diagnostic } else { json!({ "env": splice.token_env, "checked": false }) },
         "keyring": keyring,
+        "chrome": chrome,
         "firefoxProfile": config.firefox.profile()
     })
 }
@@ -382,15 +400,48 @@ mod tests {
         Err(AppError::new("session_missing", "missing", "hint"))
     }
 
+    fn firefox_locked(_: Option<&str>) -> Result<Session, AppError> {
+        Err(AppError::new("cookie_read_failed", "locked", "hint"))
+    }
+
+    fn chrome_ok() -> Result<Session, AppError> {
+        Session::from_token(
+            TokenOrigin::Chrome,
+            "http://127.0.0.1:9223",
+            sample_token(LATER),
+            NOW,
+        )
+    }
+
+    fn chrome_down() -> Result<Session, AppError> {
+        Err(AppError::new("cdp_unreachable", "down", "hint"))
+    }
+
+    fn chrome_signed_out() -> Result<Session, AppError> {
+        Err(AppError::new("session_missing", "signed out", "hint"))
+    }
+
     fn no_env(_: &str) -> Option<String> {
         None
     }
 
+    /// Chrome is not running unless a test passes it through `resolve_browsers`.
     fn resolve_with(
         config_text: &str,
         profile: Option<&str>,
         env: &dyn Fn(&str) -> Option<String>,
         store: &dyn TokenStore,
+        firefox: &dyn Fn(Option<&str>) -> Result<Session, AppError>,
+    ) -> Result<Session, AppError> {
+        resolve_browsers(config_text, profile, env, store, &chrome_down, firefox)
+    }
+
+    fn resolve_browsers(
+        config_text: &str,
+        profile: Option<&str>,
+        env: &dyn Fn(&str) -> Option<String>,
+        store: &dyn TokenStore,
+        chrome: &dyn Fn() -> Result<Session, AppError>,
         firefox: &dyn Fn(Option<&str>) -> Result<Session, AppError>,
     ) -> Result<Session, AppError> {
         let config = parse(config_text).unwrap();
@@ -400,10 +451,79 @@ mod tests {
             &Sources {
                 env,
                 store,
+                chrome,
                 firefox,
                 now: NOW,
             },
         )
+    }
+
+    #[test]
+    fn auto_reads_chrome_after_keyring_and_before_firefox() {
+        let empty = FakeStore::default();
+        let session = resolve_browsers("", None, &no_env, &empty, &chrome_ok, &firefox_ok).unwrap();
+        assert_eq!(session.origin, TokenOrigin::Chrome);
+        assert_eq!(session.location, "http://127.0.0.1:9223");
+        assert_eq!(session.firefox_profile(), None);
+
+        let store = with_item(&sample_token(LATER));
+        let session = resolve_browsers("", None, &no_env, &store, &chrome_ok, &firefox_ok).unwrap();
+        assert_eq!(session.origin, TokenOrigin::Keyring);
+
+        let stale = with_item(&sample_token(10));
+        let session =
+            resolve_browsers("", None, &no_env, &stale, &chrome_ok, &firefox_missing).unwrap();
+        assert_eq!(session.origin, TokenOrigin::Chrome);
+
+        let session =
+            resolve_browsers("", None, &no_env, &empty, &chrome_down, &firefox_ok).unwrap();
+        assert_eq!(session.origin, TokenOrigin::Firefox);
+    }
+
+    #[test]
+    fn auto_reports_the_chrome_error_when_both_browsers_fail() {
+        let empty = FakeStore::default();
+        let error = resolve_browsers("", None, &no_env, &empty, &chrome_down, &firefox_missing)
+            .unwrap_err();
+        assert_eq!(error.code, "cdp_unreachable");
+
+        let error =
+            resolve_browsers("", None, &no_env, &empty, &chrome_down, &firefox_locked).unwrap_err();
+        assert_eq!(error.code, "cdp_unreachable");
+
+        let stale = with_item(&sample_token(10));
+        let error =
+            resolve_browsers("", None, &no_env, &stale, &chrome_down, &firefox_locked).unwrap_err();
+        assert_eq!(error.code, "session_expired");
+
+        let error = resolve_browsers(
+            "",
+            None,
+            &no_env,
+            &empty,
+            &chrome_signed_out,
+            &firefox_locked,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "signed out");
+    }
+
+    #[test]
+    fn chrome_source_does_not_fall_through() {
+        let token = sample_token(LATER);
+        let env = |_: &str| Some(token.clone());
+        let store = with_item(&sample_token(LATER));
+        let config = "[splice]\ntoken_source = \"chrome\"\n";
+        let session =
+            resolve_browsers(config, None, &env, &store, &chrome_ok, &firefox_ok).unwrap();
+        assert_eq!(session.origin, TokenOrigin::Chrome);
+        let error =
+            resolve_browsers(config, None, &env, &store, &chrome_down, &firefox_ok).unwrap_err();
+        assert_eq!(error.code, "cdp_unreachable");
+
+        let session =
+            resolve_browsers(config, Some("work"), &env, &store, &chrome_ok, &firefox_ok).unwrap();
+        assert_eq!(session.firefox_profile(), Some("work"));
     }
 
     #[test]
@@ -577,11 +697,18 @@ mod tests {
         assert_eq!(report["env"]["source"], "env");
         assert_eq!(report["keyring"]["present"], true);
         assert_eq!(report["tokenSource"], "auto");
+        // This env answers every name, so SPLICECLAW_CDP holds a non-URL.
+        assert_eq!(report["chrome"]["checked"], true);
+        assert_eq!(report["chrome"]["error"], "cdp_endpoint_invalid");
+        let report = diagnostics(&config, &no_env, &store);
+        assert_eq!(report["chrome"]["mode"], "port");
+        assert_eq!(report["chrome"]["location"], "http://127.0.0.1:9223");
 
         let config = parse("[splice]\ntoken_source = \"firefox\"\n").unwrap();
         let report = diagnostics(&config, &env, &store);
         assert_eq!(report["keyring"]["checked"], false);
         assert_eq!(report["env"]["checked"], false);
+        assert_eq!(report["chrome"]["checked"], false);
     }
 
     #[test]

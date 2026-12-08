@@ -1,4 +1,5 @@
 mod auth;
+mod chrome;
 mod cli;
 mod config;
 mod error;
@@ -99,8 +100,13 @@ fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+fn chrome_target(config: &Config) -> Result<chrome::Chrome, AppError> {
+    chrome::select(&config.chrome, std::env::consts::OS, &process_env)
+}
+
 fn session(cli: &Cli, config: &Config, locations: &Locations) -> Result<Session, AppError> {
     let now = now_seconds()?;
+    let chrome = || chrome::read_session(&chrome_target(config)?, now);
     let firefox = |profile: Option<&str>| read_session(&locations.firefox, profile, now);
     auth::resolve(
         config,
@@ -108,10 +114,27 @@ fn session(cli: &Cli, config: &Config, locations: &Locations) -> Result<Session,
         &Sources {
             env: &process_env,
             store: &OsKeyring,
+            chrome: &chrome,
             firefox: &firefox,
             now,
         },
     )
+}
+
+/// Loopback only: whether Chrome answers. No DevTools session is opened and no cookie is requested.
+fn chrome_report(config: &Config) -> Value {
+    if !config.splice.token_source.uses_chrome() {
+        return json!({ "checked": false });
+    }
+    match chrome_target(config) {
+        Ok(chrome) => {
+            let mut report = chrome::probe(&chrome);
+            report["mode"] = json!(chrome.mode());
+            report["location"] = json!(chrome.location());
+            report
+        }
+        Err(error) => json!({ "error": error.code }),
+    }
 }
 
 fn run(cli: &Cli) -> Result<Value, AppError> {
@@ -149,6 +172,7 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
                     "present": loaded.present
                 },
                 "token": auth::diagnostics(config, &process_env, &OsKeyring),
+                "chromeCdp": chrome_report(config),
                 "firefoxConfig": firefox_present(&locations.firefox),
                 "firefoxExecutable": firefox_executable_present(),
                 "envToken": process_env(&config.splice.token_env)
@@ -159,10 +183,13 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
             command:
                 AuthCommand::Login {
                     with_token,
+                    from_chrome,
                     from_firefox,
                 },
         } => {
-            let session = if *from_firefox {
+            let session = if *from_chrome {
+                chrome::read_session(&chrome_target(config)?, now_seconds()?)?
+            } else if *from_firefox {
                 read_session(
                     &locations.firefox,
                     cli.profile.as_deref().or(config.firefox.profile()),
@@ -184,7 +211,8 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
                 command,
                 "Stored the Splice token in the OS keyring. The value was not printed. Splice was not contacted.",
                 json!({
-                    "from": if *from_firefox { "firefox" } else { "stdin" },
+                    "from": if *from_chrome { "chrome" } else if *from_firefox { "firefox" } else { "stdin" },
+                    "chrome": from_chrome.then(|| session.location.clone()),
                     "firefoxProfile": session.firefox_profile(),
                     "keyring": {
                         "service": config.splice.token_keyring_service,
@@ -196,15 +224,30 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
             ))
         }
         Command::Auth {
+            command: AuthCommand::Open,
+        } => {
+            let chrome = chrome_target(config)?;
+            chrome::open_sign_in(&chrome)?;
+            Ok(success(
+                command,
+                "Opened splice.com in Chrome. Sign in there, then run spliceclaw auth status --live. Nothing was read.",
+                json!({
+                    "mode": chrome.mode(),
+                    "chrome": chrome.location(),
+                    "url": chrome::SIGN_IN_URL
+                }),
+            ))
+        }
+        Command::Auth {
             command: AuthCommand::Logout,
         } => {
             let removed = auth::forget(config, &OsKeyring)?;
             Ok(success(
                 command,
                 if removed {
-                    "Removed the Splice token from the OS keyring. Firefox was not touched."
+                    "Removed the Splice token from the OS keyring. The browsers were not touched."
                 } else {
-                    "No Splice token was stored in the OS keyring. Firefox was not touched."
+                    "No Splice token was stored in the OS keyring. The browsers were not touched."
                 },
                 json!({
                     "removed": removed,
