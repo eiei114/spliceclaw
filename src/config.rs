@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chrome::{DEFAULT_ENDPOINT, Endpoint};
 use crate::error::AppError;
 
 pub(crate) const APP: &str = "spliceclaw";
@@ -21,15 +22,26 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"version = 1
 
 [splice]
 # Where the Splice session token comes from. The token is never written here.
-#   auto     SPLICECLAW_TOKEN, then the OS keyring item, then Firefox (default)
+#   auto     SPLICECLAW_TOKEN, the OS keyring item, the resident Chrome, then Firefox (default)
 #   env      the environment variable, then the OS keyring item
 #   keyring  the OS keyring item only
+#   chrome   the resident Chrome only
 #   firefox  the Firefox cookie only
 #   none     no live Splice access
 token_source = "auto"
 token_env = "SPLICECLAW_TOKEN"
 token_keyring_service = "spliceclaw"
 token_keyring_account = "splice_token"
+
+[chrome]
+# DevTools port of the resident Chrome (--remote-debugging-port), shared with fabcli.
+# Loopback http only. SPLICECLAW_CDP overrides it and user_data_dir.
+endpoint = "http://127.0.0.1:9223"
+# Set to read your everyday Chrome instead, after "Allow remote debugging" at
+# chrome://inspect/#remote-debugging. "default" is the OS's standard Chrome
+# directory; an absolute path picks another. Chrome asks for permission on every
+# connection, so store the token once with spliceclaw auth login --from-chrome.
+user_data_dir = ""
 
 [firefox]
 # Firefox profile name from profiles.ini. Empty selects the default profile.
@@ -43,6 +55,7 @@ pub(crate) enum TokenSource {
     Auto,
     Env,
     Keyring,
+    Chrome,
     Firefox,
     None,
 }
@@ -50,6 +63,10 @@ pub(crate) enum TokenSource {
 impl TokenSource {
     pub fn uses_keyring(self) -> bool {
         matches!(self, Self::Auto | Self::Env | Self::Keyring)
+    }
+
+    pub fn uses_chrome(self) -> bool {
+        matches!(self, Self::Auto | Self::Chrome)
     }
 
     pub fn uses_env(self) -> bool {
@@ -62,6 +79,7 @@ impl TokenSource {
 pub(crate) struct Config {
     pub version: u32,
     pub splice: SpliceConfig,
+    pub chrome: ChromeConfig,
     pub firefox: FirefoxConfig,
 }
 
@@ -70,6 +88,7 @@ impl Default for Config {
         Self {
             version: 1,
             splice: SpliceConfig::default(),
+            chrome: ChromeConfig::default(),
             firefox: FirefoxConfig::default(),
         }
     }
@@ -101,6 +120,22 @@ impl SpliceConfig {
             "{}/{}",
             self.token_keyring_service, self.token_keyring_account
         )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct ChromeConfig {
+    pub endpoint: String,
+    pub user_data_dir: String,
+}
+
+impl Default for ChromeConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: DEFAULT_ENDPOINT.to_owned(),
+            user_data_dir: String::new(),
+        }
     }
 }
 
@@ -228,6 +263,9 @@ fn validate(config: &Config) -> Result<(), AppError> {
         || !env_name_ok(&splice.token_env)
         || !service_ok(&splice.token_keyring_service)
         || !label_ok(&splice.token_keyring_account)
+        || Endpoint::parse(&config.chrome.endpoint).is_none()
+        || config.chrome.user_data_dir.len() > 1_024
+        || config.chrome.user_data_dir.chars().any(char::is_control)
         || config.firefox.profile.len() > 256
         || config.firefox.profile.chars().any(char::is_control)
     {
@@ -359,6 +397,23 @@ mod tests {
         assert!(parse("version = 2\n").is_err());
         assert!(parse("[splice]\ntoken_keyring_service = \"a.a\"\n").is_err());
         assert!(parse("[splice]\ntoken_keyring_account = \"b.a\"\n").is_ok());
+        assert!(parse("[chrome]\nendpoint = \"http://10.0.0.5:9223\"\n").is_err());
+        assert!(parse("[chrome]\nport = 9223\n").is_err());
+    }
+
+    #[test]
+    fn reads_chrome_source_and_endpoint() {
+        let config = parse(
+            "[splice]\ntoken_source = \"chrome\"\n[chrome]\nendpoint = \"http://localhost:9222\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.splice.token_source, TokenSource::Chrome);
+        assert!(config.splice.token_source.uses_chrome());
+        assert!(!config.splice.token_source.uses_keyring());
+        assert_eq!(config.chrome.endpoint, "http://localhost:9222");
+        assert_eq!(parse("").unwrap().chrome.endpoint, DEFAULT_ENDPOINT);
+        assert_eq!(parse("").unwrap().chrome.user_data_dir, "");
+        assert!(parse("[chrome]\nuser_data_dir = \"a\\u0007b\"\n").is_err());
     }
 
     #[test]

@@ -104,7 +104,7 @@ impl Secret {
             return Err(AppError::new(
                 "session_invalid",
                 "The stored Splice session cannot be used.",
-                "Sign in to splice.com in Firefox again. Do not paste the cookie into the terminal.",
+                "Sign in to splice.com in the browser again. Do not paste the cookie into the terminal.",
             ));
         }
         Ok(Self(Zeroizing::new(value)))
@@ -142,6 +142,7 @@ fn token_shape(value: &str) -> bool {
 pub(crate) enum TokenOrigin {
     Env,
     Keyring,
+    Chrome,
     Firefox,
 }
 
@@ -150,6 +151,7 @@ impl TokenOrigin {
         match self {
             Self::Env => "The Splice session from the token environment variable has expired.",
             Self::Keyring => "The Splice session in the OS keyring has expired.",
+            Self::Chrome => "The Splice session in the resident Chrome has expired.",
             Self::Firefox => "The Splice session in Firefox has expired.",
         }
     }
@@ -158,10 +160,13 @@ impl TokenOrigin {
     pub fn refresh_hint(self) -> &'static str {
         match self {
             Self::Env => {
-                "Replace or unset the environment variable named by token_env (default SPLICECLAW_TOKEN). It overrides the keyring and Firefox."
+                "Replace or unset the environment variable named by token_env (default SPLICECLAW_TOKEN). It overrides the keyring and the browsers."
             }
             Self::Keyring => {
-                "Sign in to splice.com in Firefox, then run spliceclaw auth login --from-firefox, or pipe a fresh token to spliceclaw auth login --with-token."
+                "Sign in to splice.com in the resident Chrome or Firefox, then run spliceclaw auth login --from-chrome or spliceclaw auth login --from-firefox, or pipe a fresh token to spliceclaw auth login --with-token."
+            }
+            Self::Chrome => {
+                "Sign in to splice.com again in the resident Chrome (spliceclaw auth open opens it). Do not paste the cookie into the terminal."
             }
             Self::Firefox => {
                 "Open splice.com in that Firefox profile and sign in again. Do not paste the cookie into the terminal."
@@ -172,7 +177,7 @@ impl TokenOrigin {
 
 pub(crate) struct Session {
     pub origin: TokenOrigin,
-    /// Env var name, keyring `service/account`, or Firefox profile name.
+    /// Env var name, keyring `service/account`, Chrome DevTools endpoint, or Firefox profile name.
     pub location: String,
     token: Secret,
 }
@@ -399,7 +404,7 @@ pub(crate) fn read_session(
         return Err(AppError::new(
             code,
             "No unique unexpired Splice session was found in the selected Firefox profile.",
-            "Open splice.com in that Firefox profile and sign in. On hosts without Firefox, store a token with spliceclaw auth login --with-token or set SPLICECLAW_TOKEN. Container tabs are not selected.",
+            "Open splice.com in that Firefox profile and sign in, or use the resident Chrome (spliceclaw auth open). On hosts without a browser, store a token with spliceclaw auth login --with-token or set SPLICECLAW_TOKEN. Container tabs are not selected.",
         ));
     }
     Session::from_token(
