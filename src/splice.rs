@@ -480,7 +480,7 @@ fn graphql(session: &Session, query: &str, variables: Value) -> Result<Value, Ap
         AppError::new(
             "session_invalid",
             "The Splice session cannot be sent.",
-            "Open splice.com in Firefox and sign in again.",
+            session.refresh_hint(),
         )
     })?;
     authorization.set_sensitive(true);
@@ -501,8 +501,8 @@ fn graphql(session: &Session, query: &str, variables: Value) -> Result<Value, Ap
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return Err(AppError::http(
             "session_rejected",
-            "Splice rejected the Firefox session.",
-            "Open splice.com in that Firefox profile and sign in again. Do not paste a cookie.",
+            "Splice rejected the session.",
+            session.refresh_hint(),
             status.as_u16(),
         ));
     }

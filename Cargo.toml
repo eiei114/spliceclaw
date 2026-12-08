@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
-description = "Search your own Splice Sounds library from the Firefox session"
+description = "Search your own Splice Sounds library from your own Splice session"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/eiei114/spliceclaw"
 readme = "readme.md"
 authors = ["eiei114"]
-keywords = ["splice", "cli", "firefox", "samples"]
+keywords = ["splice", "cli", "firefox", "keyring", "samples"]
 categories = ["command-line-utilities"]
 include = [
     "Cargo.toml",
@@ -28,10 +28,12 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive"] }
+keyring = "4.2.0"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+toml = "1"
 zeroize = "1.9.1"
 
 [dev-dependencies]
