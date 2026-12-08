@@ -153,6 +153,21 @@ impl TokenOrigin {
             Self::Firefox => "The Splice session in Firefox has expired.",
         }
     }
+
+    /// How to get a fresh token for this source.
+    pub fn refresh_hint(self) -> &'static str {
+        match self {
+            Self::Env => {
+                "Replace or unset the environment variable named by token_env (default SPLICECLAW_TOKEN). It overrides the keyring and Firefox."
+            }
+            Self::Keyring => {
+                "Sign in to splice.com in Firefox, then run spliceclaw auth login --from-firefox, or pipe a fresh token to spliceclaw auth login --with-token."
+            }
+            Self::Firefox => {
+                "Open splice.com in that Firefox profile and sign in again. Do not paste the cookie into the terminal."
+            }
+        }
+    }
 }
 
 pub(crate) struct Session {
@@ -186,7 +201,7 @@ impl Session {
             return Err(AppError::new(
                 "session_expired",
                 origin.expired_message(),
-                "Sign in to splice.com in Firefox again. If you keep the token in the OS keyring, refresh it with spliceclaw auth login --from-firefox.",
+                origin.refresh_hint(),
             ));
         }
         Ok(Self {
@@ -207,6 +222,10 @@ impl Session {
 
     pub fn expires_at(&self) -> Option<u64> {
         jwt_expiry(self.token.as_str())
+    }
+
+    pub fn refresh_hint(&self) -> &'static str {
+        self.origin.refresh_hint()
     }
 
     pub fn firefox_profile(&self) -> Option<&str> {

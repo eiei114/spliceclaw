@@ -158,17 +158,17 @@ fn expand_home(
     os: &str,
     env: &impl Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, AppError> {
+    // Only a leading `~` is rewritten. Other characters, including spaces, are kept.
     let Some(text) = raw.to_str() else {
         return Ok(raw.to_path_buf());
     };
-    let text = text.trim();
     if text == "~" {
         return home_dir(os, env).ok_or_else(home_missing);
     }
     if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
         return Ok(home_dir(os, env).ok_or_else(home_missing)?.join(rest));
     }
-    Ok(PathBuf::from(text))
+    Ok(raw.to_path_buf())
 }
 
 pub(crate) fn resolve_path(
@@ -216,11 +216,17 @@ fn label_ok(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
+/// Windows Credential Manager names an item `account.service`. A dot in the
+/// service would let two configs share one item, so it is refused everywhere.
+fn service_ok(value: &str) -> bool {
+    label_ok(value) && !value.contains('.')
+}
+
 fn validate(config: &Config) -> Result<(), AppError> {
     let splice = &config.splice;
     if config.version != 1
         || !env_name_ok(&splice.token_env)
-        || !label_ok(&splice.token_keyring_service)
+        || !service_ok(&splice.token_keyring_service)
         || !label_ok(&splice.token_keyring_account)
         || config.firefox.profile.len() > 256
         || config.firefox.profile.chars().any(char::is_control)
@@ -270,13 +276,16 @@ pub(crate) fn write_default(path: &Path, force: bool) -> Result<bool, AppError> 
             "Check that the config directory is writable.",
         )
     };
-    let existed = path.exists();
-    if existed && !force {
-        return Err(AppError::new(
+    let exists = || {
+        AppError::new(
             "config_exists",
             "A spliceclaw config already exists.",
             "Keep it, or add --force to replace it with the defaults.",
-        ));
+        )
+    };
+    let existed = path.exists();
+    if existed && !force {
+        return Err(exists());
     }
     if let Some(parent) = path
         .parent()
@@ -285,13 +294,25 @@ pub(crate) fn write_default(path: &Path, force: bool) -> Result<bool, AppError> 
         std::fs::create_dir_all(parent).map_err(|_| failed())?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        // Atomic: never truncate a config that appeared after the check above.
+        options.create_new(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|_| failed())?;
+    let mut file = options.open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            exists()
+        } else {
+            failed()
+        }
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -336,6 +357,8 @@ mod tests {
         assert!(parse("[splice]\ntoken_source = \"cookie\"\n").is_err());
         assert!(parse("[splice]\ntoken_env = \"1BAD\"\n").is_err());
         assert!(parse("version = 2\n").is_err());
+        assert!(parse("[splice]\ntoken_keyring_service = \"a.a\"\n").is_err());
+        assert!(parse("[splice]\ntoken_keyring_account = \"b.a\"\n").is_ok());
     }
 
     #[test]
@@ -359,6 +382,10 @@ mod tests {
         assert_eq!(
             resolve_path(None, "linux", &env).unwrap(),
             (PathBuf::from("/home/me").join("alt.toml"), PathOrigin::Env)
+        );
+        assert_eq!(
+            resolve_path(Some(Path::new(" work.toml")), "linux", &env).unwrap(),
+            (PathBuf::from(" work.toml"), PathOrigin::Flag)
         );
         let env = env_of(&[("USERPROFILE", "C:\\Users\\me")]);
         assert_eq!(

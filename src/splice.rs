@@ -480,7 +480,7 @@ fn graphql(session: &Session, query: &str, variables: Value) -> Result<Value, Ap
         AppError::new(
             "session_invalid",
             "The Splice session cannot be sent.",
-            "Sign in to splice.com in Firefox again, then refresh any stored token.",
+            session.refresh_hint(),
         )
     })?;
     authorization.set_sensitive(true);
@@ -502,7 +502,7 @@ fn graphql(session: &Session, query: &str, variables: Value) -> Result<Value, Ap
         return Err(AppError::http(
             "session_rejected",
             "Splice rejected the session.",
-            "Sign in to splice.com in Firefox again. If the token came from the OS keyring or SPLICECLAW_TOKEN, refresh it with spliceclaw auth login. Do not paste a cookie.",
+            session.refresh_hint(),
             status.as_u16(),
         ));
     }

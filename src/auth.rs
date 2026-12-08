@@ -441,6 +441,26 @@ mod tests {
     }
 
     #[test]
+    fn expired_hints_follow_the_source() {
+        let stale = sample_token(10);
+        let env = |_: &str| Some(stale.clone());
+        let error = resolve_with("", None, &env, &FakeStore::default(), &firefox_ok).unwrap_err();
+        assert_eq!(error.code, "session_expired");
+        assert!(error.hint.contains("token_env"));
+
+        let store = with_item(&sample_token(10));
+        let error = resolve_with(
+            "[splice]\ntoken_source = \"keyring\"\n",
+            None,
+            &no_env,
+            &store,
+            &firefox_ok,
+        )
+        .unwrap_err();
+        assert!(error.hint.contains("auth login --from-firefox"));
+    }
+
+    #[test]
     fn profile_flag_forces_firefox() {
         let token = sample_token(LATER);
         let env = |_: &str| Some(token.clone());

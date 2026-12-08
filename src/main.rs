@@ -162,20 +162,21 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
                     from_firefox,
                 },
         } => {
-            let now = now_seconds()?;
             let session = if *from_firefox {
                 read_session(
                     &locations.firefox,
                     cli.profile.as_deref().or(config.firefox.profile()),
-                    now,
+                    now_seconds()?,
                 )?
             } else {
                 debug_assert!(*with_token);
+                // Read first: the pipe may stay open for a while, so check expiry after EOF.
+                let token = auth::read_stdin_token()?;
                 Session::from_token(
                     TokenOrigin::Keyring,
                     config.splice.keyring_path(),
-                    auth::read_stdin_token()?,
-                    now,
+                    token,
+                    now_seconds()?,
                 )?
             };
             auth::save(config, &OsKeyring, &session)?;
